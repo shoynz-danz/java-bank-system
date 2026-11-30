@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -104,6 +105,53 @@ public class TransferDispatcherTest {
             assertTrue(dispatcher.getOverloaded() > 0);
             assertEquals(1, rejectedBusiness);
             assertEquals(30, dispatcher.getSubmitted() + dispatcher.getOverloaded());
+        } finally {
+            executor.shutdown();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void asyncReportCombinesStatsAndBalance() throws Exception {
+        BankService bank = ConcurrentBankApplication.createBank();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AsyncBankReportService reportService = new AsyncBankReportService(executor);
+
+        try {
+            List<TransferResult> results = List.of(
+                    new TransferResult(1, TransferOrderStatus.SUCCESS, null),
+                    new TransferResult(2, TransferOrderStatus.REJECTED, "no money")
+            );
+            CompletableFuture<String> reportFuture = reportService.buildReport(results, 3, 500_000.0, bank);
+            String report = reportFuture.get(2, TimeUnit.SECONDS);
+
+            assertTrue(report.contains("=== ASYNC REPORT ==="));
+            assertTrue(report.contains("success=1, rejected=1, error=0, overloaded=3"));
+            assertTrue(report.contains("final=500000.0, invariant=OK"));
+        } finally {
+            executor.shutdown();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void asyncReportMarksIncompleteWhenBalanceFails() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        AsyncBankReportService reportService = new AsyncBankReportService(executor);
+
+        try {
+            List<TransferResult> results = List.of(
+                    new TransferResult(1, TransferOrderStatus.SUCCESS, null)
+            );
+            CompletableFuture<String> reportFuture = reportService.buildReport(
+                    results, 0, 500_000.0,
+                    () -> { throw new RuntimeException("snapshot failed"); }
+            );
+            String report = reportFuture.get(2, TimeUnit.SECONDS);
+
+            assertTrue(report.contains("INCOMPLETE"));
+            assertTrue(report.contains("Balance: UNAVAILABLE"));
+            assertFalse(report.contains("final=0.0"));
         } finally {
             executor.shutdown();
             executor.awaitTermination(5, TimeUnit.SECONDS);
