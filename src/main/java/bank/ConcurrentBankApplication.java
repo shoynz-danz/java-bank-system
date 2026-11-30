@@ -9,16 +9,36 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-// 28.11 этап 1: запуск 1000 заявок через пул потоков
+// 28.11 этап 2: сравнение single, fixed и cached на одинаковой нагрузке
 public class ConcurrentBankApplication {
 
     public static void main(String[] args) throws InterruptedException {
+        List<TransferOrder> orders = generateOrders(1000);
+        long delayMs = 1; // одинаковая задержка I/O для всех режимов
+
+        if (args.length > 0) {
+            runExperiment(args[0], orders, delayMs);
+        } else {
+            runExperiment("single", orders, delayMs);
+            runExperiment("fixed", orders, delayMs);
+            runExperiment("cached", orders, delayMs);
+        }
+    }
+
+    static void runExperiment(String mode, List<TransferOrder> orders, long delayMs)
+            throws InterruptedException {
         BankService bank = createBank();
         double initialTotal = bank.totalBalance();
 
-        List<TransferOrder> orders = generateOrders(1000);
-        ExecutorService executor = Executors.newFixedThreadPool(4);
-        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor);
+        ExecutorService executor = switch (mode) {
+            case "single" -> Executors.newSingleThreadExecutor();
+            case "fixed" -> Executors.newFixedThreadPool(4);
+            case "cached" -> Executors.newCachedThreadPool();
+            default -> throw new IllegalArgumentException("неизвестный режим: " + mode);
+        };
+
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, delayMs);
+        long start = System.currentTimeMillis();
 
         try {
             for (TransferOrder order : orders) {
@@ -26,14 +46,18 @@ public class ConcurrentBankApplication {
             }
         } finally {
             executor.shutdown();
-            executor.awaitTermination(30, TimeUnit.SECONDS);
+            executor.awaitTermination(60, TimeUnit.SECONDS);
         }
 
+        long elapsed = System.currentTimeMillis() - start;
         double finalTotal = bank.totalBalance();
-        System.out.println("submitted: " + dispatcher.getSubmitted());
-        System.out.println("completed: " + dispatcher.getCompleted());
-        System.out.println("success: " + bank.successfulTransfers() + ", failed: " + bank.failedTransfers());
+
+        System.out.println("=== режим: " + mode + " ===");
+        System.out.println("время: " + elapsed + " ms");
+        System.out.println("потоков: " + dispatcher.getUniqueWorkers());
+        System.out.println("completed: " + dispatcher.getCompleted() + "/" + dispatcher.getSubmitted());
         System.out.println("total: " + initialTotal + " -> " + finalTotal);
+        System.out.println();
     }
 
     static BankService createBank() {
