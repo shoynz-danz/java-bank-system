@@ -1,11 +1,16 @@
 package bank;
 
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// 28.11 этап 1-2: диспетчер заявок + учёт потоков пула
+// 28.11 этап 1-4: диспетчер заявок через ExecutorService и Callable/Future
 public class TransferDispatcher {
 
     private final BankService bank;
@@ -30,10 +35,6 @@ public class TransferDispatcher {
         executor.execute(() -> {
             String name = Thread.currentThread().getName();
             workers.add(name);
-
-            if (order.id() <= 5) {
-                System.out.println("заявка " + order.id() + " -> " + name);
-            }
             try {
                 if (delayMs > 0) {
                     Thread.sleep(delayMs);
@@ -48,6 +49,52 @@ public class TransferDispatcher {
         });
     }
 
+    public Future<TransferResult> submit(TransferOrder order) {
+        submitted.incrementAndGet();
+        return executor.submit(() -> {
+            workers.add(Thread.currentThread().getName());
+            try {
+                if (delayMs > 0) {
+                    Thread.sleep(delayMs);
+                }
+                bank.transfer(order.from(), order.to(), order.amount());
+                return new TransferResult(order.id(), TransferOrderStatus.SUCCESS, null);
+            } catch (InsufficientFundsException | IllegalArgumentException | EntityNotFoundException
+                     | TransferLimitExceededException | IllegalStateException e) {
+                return new TransferResult(order.id(), TransferOrderStatus.REJECTED, e.getMessage());
+            } finally {
+                completed.incrementAndGet();
+            }
+        });
+    }
+
+    public Future<TransferResult> submitTask(Callable<TransferResult> task) {
+        submitted.incrementAndGet();
+        return executor.submit(() -> {
+            workers.add(Thread.currentThread().getName());
+            try {
+                return task.call();
+            } finally {
+                completed.incrementAndGet();
+            }
+        });
+    }
+
+    public TransferResult collectResult(long orderId, Future<TransferResult> future, long timeoutMs) {
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            return new TransferResult(orderId, TransferOrderStatus.ERROR, "timeout");
+        } catch (ExecutionException e) {
+            String msg = e.getCause() != null ? e.getCause().getMessage() : e.getMessage();
+            return new TransferResult(orderId, TransferOrderStatus.ERROR, msg);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new TransferResult(orderId, TransferOrderStatus.ERROR, "interrupted");
+        }
+    }
+
     public int getSubmitted() {
         return submitted.get();
     }
@@ -56,11 +103,11 @@ public class TransferDispatcher {
         return completed.get();
     }
 
-    public int getUniqueWorkers() {
-        return workers.size();
-    }
-
     public int getPending() {
         return submitted.get() - completed.get();
+    }
+
+    public int getUniqueWorkers() {
+        return workers.size();
     }
 }

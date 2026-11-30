@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Future;
 
 // 28.11 этап 2: сравнение single, fixed и cached на одинаковой нагрузке
 public class ConcurrentBankApplication {
@@ -18,13 +19,19 @@ public class ConcurrentBankApplication {
         double initialTotal = bank.totalBalance();
 
         ExecutorService executor = Executors.newFixedThreadPool(4);
-        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 10);
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 5);
         ScheduledBankMonitor monitor = new ScheduledBankMonitor(bank, dispatcher, initialTotal);
+
+        List<Future<TransferResult>> futures = new ArrayList<>();
+        List<TransferResult> results = new ArrayList<>();
 
         monitor.start();
         try {
             for (TransferOrder order : orders) {
-                dispatcher.dispatch(order);
+                futures.add(dispatcher.submit(order));
+            }
+            for (int i = 0; i < orders.size(); i++) {
+                results.add(dispatcher.collectResult(orders.get(i).id(), futures.get(i), 5000));
             }
         } finally {
             executor.shutdown();
@@ -32,8 +39,17 @@ public class ConcurrentBankApplication {
             monitor.stop();
         }
 
+        int success = 0;
+        int rejected = 0;
+        int error = 0;
+        for (TransferResult r : results) {
+            if (r.status() == TransferOrderStatus.SUCCESS) success++;
+            else if (r.status() == TransferOrderStatus.REJECTED) rejected++;
+            else error++;
+        }
+
         double finalTotal = bank.totalBalance();
-        System.out.println("completed: " + dispatcher.getCompleted() + "/" + dispatcher.getSubmitted());
+        System.out.println("RESULTS: SUCCESS=" + success + ", REJECTED=" + rejected + ", ERROR=" + error);
         System.out.println("total: " + initialTotal + " -> " + finalTotal);
     }
 
