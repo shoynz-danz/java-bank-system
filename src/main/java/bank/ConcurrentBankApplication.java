@@ -14,15 +14,27 @@ public class ConcurrentBankApplication {
 
     public static void main(String[] args) throws InterruptedException {
         List<TransferOrder> orders = generateOrders(1000);
-        long delayMs = 1; // одинаковая задержка I/O для всех режимов
+        BankService bank = createBank();
+        double initialTotal = bank.totalBalance();
 
-        if (args.length > 0) {
-            runExperiment(args[0], orders, delayMs);
-        } else {
-            runExperiment("single", orders, delayMs);
-            runExperiment("fixed", orders, delayMs);
-            runExperiment("cached", orders, delayMs);
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 10);
+        ScheduledBankMonitor monitor = new ScheduledBankMonitor(bank, dispatcher, initialTotal);
+
+        monitor.start();
+        try {
+            for (TransferOrder order : orders) {
+                dispatcher.dispatch(order);
+            }
+        } finally {
+            executor.shutdown();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            monitor.stop();
         }
+
+        double finalTotal = bank.totalBalance();
+        System.out.println("completed: " + dispatcher.getCompleted() + "/" + dispatcher.getSubmitted());
+        System.out.println("total: " + initialTotal + " -> " + finalTotal);
     }
 
     static void runExperiment(String mode, List<TransferOrder> orders, long delayMs)

@@ -59,4 +59,8 @@ public class TransferDispatcher {
     public int getUniqueWorkers() {
         return workers.size();
     }
+
+    public int getPending() {
+        return submitted.get() - completed.get();
+    }
 }
