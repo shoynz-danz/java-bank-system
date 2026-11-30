@@ -9,6 +9,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.RejectedExecutionException;
 
 // 28.11 этап 1-4: диспетчер заявок через ExecutorService и Callable/Future
 public class TransferDispatcher {
@@ -51,21 +52,27 @@ public class TransferDispatcher {
 
     public Future<TransferResult> submit(TransferOrder order) {
         submitted.incrementAndGet();
-        return executor.submit(() -> {
-            workers.add(Thread.currentThread().getName());
-            try {
-                if (delayMs > 0) {
-                    Thread.sleep(delayMs);
+        try {
+            return executor.submit(() -> {
+                workers.add(Thread.currentThread().getName());
+                try {
+                    if (delayMs > 0) {
+                        Thread.sleep(delayMs);
+                    }
+                    bank.transfer(order.from(), order.to(), order.amount());
+                    return new TransferResult(order.id(), TransferOrderStatus.SUCCESS, null);
+                } catch (InsufficientFundsException | IllegalArgumentException | EntityNotFoundException
+                         | TransferLimitExceededException | IllegalStateException e) {
+                    return new TransferResult(order.id(), TransferOrderStatus.REJECTED, e.getMessage());
+                } finally {
+                    completed.incrementAndGet();
                 }
-                bank.transfer(order.from(), order.to(), order.amount());
-                return new TransferResult(order.id(), TransferOrderStatus.SUCCESS, null);
-            } catch (InsufficientFundsException | IllegalArgumentException | EntityNotFoundException
-                     | TransferLimitExceededException | IllegalStateException e) {
-                return new TransferResult(order.id(), TransferOrderStatus.REJECTED, e.getMessage());
-            } finally {
-                completed.incrementAndGet();
-            }
-        });
+            });
+        } catch (RejectedExecutionException e) {
+            submitted.decrementAndGet();
+            overloaded.incrementAndGet();
+            return null;
+        }
     }
 
     public Future<TransferResult> submitTask(Callable<TransferResult> task) {
@@ -103,11 +110,17 @@ public class TransferDispatcher {
         return completed.get();
     }
 
+    private final AtomicInteger overloaded = new AtomicInteger();
+
     public int getPending() {
         return submitted.get() - completed.get();
     }
 
     public int getUniqueWorkers() {
         return workers.size();
+    }
+
+    public int getOverloaded() {
+        return overloaded.get();
     }
 }

@@ -8,6 +8,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -62,6 +65,47 @@ public class TransferDispatcherTest {
             assertEquals("timeout", rSlow.reason());
         } finally {
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void boundedQueueCountsOverloadedSeparatelyFromBusinessRejections() throws Exception {
+        BankService bank = ConcurrentBankApplication.createBank();
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                1, 2, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(3),
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 50);
+
+        List<TransferOrder> accepted = new ArrayList<>();
+        List<Future<TransferResult>> futures = new ArrayList<>();
+        try {
+            for (int i = 1; i <= 30; i++) {
+                double amount = (i == 1) ? 500_000 : 10; // 1-я заявка: бизнес-отказ (нет денег)
+                TransferOrder order = new TransferOrder(
+                        i, new AccountNumber("0000000001"), new AccountNumber("0000000002"), amount);
+                Future<TransferResult> f = dispatcher.submit(order);
+                if (f != null) {
+                    accepted.add(order);
+                    futures.add(f);
+                }
+            }
+
+            int rejectedBusiness = 0;
+            for (int i = 0; i < accepted.size(); i++) {
+                TransferResult r = dispatcher.collectResult(accepted.get(i).id(), futures.get(i), 2000);
+                if (r.status() == TransferOrderStatus.REJECTED) {
+                    rejectedBusiness++;
+                }
+            }
+
+            assertTrue(dispatcher.getOverloaded() > 0);
+            assertEquals(1, rejectedBusiness);
+            assertEquals(30, dispatcher.getSubmitted() + dispatcher.getOverloaded());
+        } finally {
+            executor.shutdown();
             executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }

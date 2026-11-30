@@ -9,11 +9,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Future;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 
 // 28.11 этап 2: сравнение single, fixed и cached на одинаковой нагрузке
 public class ConcurrentBankApplication {
 
     public static void main(String[] args) throws InterruptedException {
+        if (args.length > 0 && "overload".equals(args[0])) {
+            runOverloadDemo();
+            return;
+        }
+
         List<TransferOrder> orders = generateOrders(1000);
         BankService bank = createBank();
         double initialTotal = bank.totalBalance();
@@ -127,5 +134,45 @@ public class ConcurrentBankApplication {
             }
         }
         return list;
+    }
+
+    static void runOverloadDemo() throws InterruptedException {
+        BankService bank = createBank();
+        List<TransferOrder> orders = generateOrders(200);
+
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                2,
+                4,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(10),
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 20);
+
+        List<TransferOrder> accepted = new ArrayList<>();
+        List<Future<TransferResult>> futures = new ArrayList<>();
+
+        try {
+            for (TransferOrder order : orders) {
+                Future<TransferResult> f = dispatcher.submit(order);
+                if (f != null) {
+                    accepted.add(order);
+                    futures.add(f);
+                }
+            }
+            for (int i = 0; i < accepted.size(); i++) {
+                dispatcher.collectResult(accepted.get(i).id(), futures.get(i), 5000);
+            }
+        } finally {
+            executor.shutdown();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+        }
+
+        System.out.println("=== OVERLOAD DEMO ===");
+        System.out.println("total orders: " + orders.size());
+        System.out.println("accepted:     " + dispatcher.getSubmitted());
+        System.out.println("overloaded:   " + dispatcher.getOverloaded());
+        System.out.println("completed:    " + dispatcher.getCompleted());
     }
 }
