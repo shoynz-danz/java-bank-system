@@ -157,4 +157,44 @@ public class TransferDispatcherTest {
             executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
+
+    @Test
+    void thousandOrdersPreserveInvariantAndAccountEveryTask() throws Exception {
+        BankService bank = ConcurrentBankApplication.createBank();
+        double initialTotal = bank.totalBalance();
+        List<TransferOrder> orders = ConcurrentBankApplication.generateOrders(1000);
+
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor);
+        ScheduledBankMonitor monitor = new ScheduledBankMonitor(bank, dispatcher, initialTotal);
+
+        monitor.start();
+        List<Future<TransferResult>> futures = new ArrayList<>();
+        try {
+            for (TransferOrder order : orders) {
+                futures.add(dispatcher.submit(order));
+            }
+            executor.shutdown();
+
+            int success = 0;
+            int rejected = 0;
+            int error = 0;
+            for (int i = 0; i < orders.size(); i++) {
+                TransferResult r = dispatcher.collectResult(orders.get(i).id(), futures.get(i), 5000);
+                if (r.status() == TransferOrderStatus.SUCCESS) success++;
+                else if (r.status() == TransferOrderStatus.REJECTED) rejected++;
+                else error++;
+            }
+
+            assertEquals(1000, success + rejected + error);
+            assertEquals(success, bank.successfulTransfers());
+            assertEquals(rejected, bank.failedTransfers());
+            assertEquals(initialTotal, bank.totalBalance());
+        } finally {
+            monitor.stop();
+            executor.shutdown();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+        assertTrue(executor.isTerminated());
+    }
 }

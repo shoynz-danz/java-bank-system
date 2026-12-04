@@ -11,11 +11,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Future;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
+
 
 // 28.11 этап 2: сравнение single, fixed и cached на одинаковой нагрузке
 public class ConcurrentBankApplication {
-
-    public static void main(String[] args) throws InterruptedException {
+    // 28.11 этап 8
+    public static void main(String[] args)
+            throws InterruptedException, ExecutionException, TimeoutException {
         if (args.length > 0 && "overload".equals(args[0])) {
             runOverloadDemo();
             return;
@@ -25,39 +29,57 @@ public class ConcurrentBankApplication {
         BankService bank = createBank();
         double initialTotal = bank.totalBalance();
 
-        ExecutorService executor = Executors.newFixedThreadPool(4);
-        TransferDispatcher dispatcher = new TransferDispatcher(bank, executor, 5);
+        ExecutorService workerExecutor = Executors.newFixedThreadPool(4);
+        ExecutorService reportExecutor = Executors.newFixedThreadPool(2);
+        TransferDispatcher dispatcher = new TransferDispatcher(bank, workerExecutor, 5);
         ScheduledBankMonitor monitor = new ScheduledBankMonitor(bank, dispatcher, initialTotal);
+        AsyncBankReportService reportService = new AsyncBankReportService(reportExecutor);
 
+        List<Long> orderIds = new ArrayList<>();
         List<Future<TransferResult>> futures = new ArrayList<>();
         List<TransferResult> results = new ArrayList<>();
 
         monitor.start();
         try {
             for (TransferOrder order : orders) {
-                futures.add(dispatcher.submit(order));
+                Future<TransferResult> f = dispatcher.submit(order);
+                if (f != null) {
+                    orderIds.add(order.id());
+                    futures.add(f);
+                }
             }
-            for (int i = 0; i < orders.size(); i++) {
-                results.add(dispatcher.collectResult(orders.get(i).id(), futures.get(i), 5000));
+
+            // тестовая ошибочная задача (проверяем, что процесс всё равно завершится штатно)
+            Future<TransferResult> failingTask = dispatcher.submitTask(() -> {
+                throw new RuntimeException("simulated task error");
+            });
+            orderIds.add(1001L);
+            futures.add(failingTask);
+
+            // прекращаем приём новых заявок и собираем все результаты
+            workerExecutor.shutdown();
+
+            for (int i = 0; i < futures.size(); i++) {
+                results.add(dispatcher.collectResult(orderIds.get(i), futures.get(i), 5000));
             }
+
+            workerExecutor.awaitTermination(30, TimeUnit.SECONDS);
+            monitor.stop();
+
+            String finalReport = reportService
+                    .buildReport(results, dispatcher.getOverloaded(), initialTotal, bank)
+                    .get(10, TimeUnit.SECONDS);
+
+            System.out.println();
+            System.out.println(finalReport);
+            System.out.println("All executors stopped.");
         } finally {
-            executor.shutdown();
-            executor.awaitTermination(30, TimeUnit.SECONDS);
+            workerExecutor.shutdown();
+            reportExecutor.shutdown();
+            workerExecutor.awaitTermination(10, TimeUnit.SECONDS);
+            reportExecutor.awaitTermination(10, TimeUnit.SECONDS);
             monitor.stop();
         }
-
-        int success = 0;
-        int rejected = 0;
-        int error = 0;
-        for (TransferResult r : results) {
-            if (r.status() == TransferOrderStatus.SUCCESS) success++;
-            else if (r.status() == TransferOrderStatus.REJECTED) rejected++;
-            else error++;
-        }
-
-        double finalTotal = bank.totalBalance();
-        System.out.println("RESULTS: SUCCESS=" + success + ", REJECTED=" + rejected + ", ERROR=" + error);
-        System.out.println("total: " + initialTotal + " -> " + finalTotal);
     }
 
     static void runExperiment(String mode, List<TransferOrder> orders, long delayMs)
