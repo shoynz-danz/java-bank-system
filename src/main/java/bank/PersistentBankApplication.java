@@ -1,13 +1,17 @@
 package bank;
 
 import bank.adapters.JdbcAccountRepository;
+import bank.adapters.JdbcTransactionJournal;
+import bank.application.AccountService;
+import bank.application.BankReports;
 import bank.db.DbConfig;
 import bank.db.DbConnectionFactory;
 import bank.domain.AccountNumber;
-import bank.domain.BankAccount;
-import bank.ports.AccountRepository;
+import bank.domain.BankOperation;
 
-// 05.12 этап 5: проверка транзакционного перевода, rollback при сбое и чтения новым соединением
+import java.util.List;
+
+// 05.12 этап 6: проверка журнала операций в PostgreSQL, rollback при сбое журнала и отчётов
 public class PersistentBankApplication {
 
     public static void main(String[] args) {
@@ -16,78 +20,76 @@ public class PersistentBankApplication {
         factory.checkConnection();
 
         JdbcAccountRepository repository = new JdbcAccountRepository(factory);
-
-        AccountNumber accA = new AccountNumber("0000000021");
-        AccountNumber accB = new AccountNumber("0000000022");
-        AccountNumber missing = new AccountNumber("9999999999");
-
-        TransferService normalTransfer = new TransferService(
-                new NoCommission(), msg -> {}, factory, repository
-        );
-        TransferService crashingTransfer = new TransferService(
-                new NoCommission(),
-                msg -> {},
-                new BlockedAccountRegistry(),
-                null,
-                factory,
-                repository,
-                () -> { throw new IllegalStateException("Искусственный сбой после списания"); }
+        JdbcTransactionJournal journal = new JdbcTransactionJournal(factory);
+        AccountService accountService = new AccountService(factory, repository, journal);
+        TransferService transferService = new TransferService(
+                new NoCommission(), msg -> {}, factory, repository, journal
         );
 
-        // Сценарий 1: успешный перевод 100
-        resetPair(repository, accA, accB);
-        System.out.println("=== Сценарий 1: успешный перевод 100 ===");
-        normalTransfer.transfer(accA, accB, 100.0);
-        printBalances(repository, accA, accB);
+        AccountNumber acc1 = new AccountNumber("0000000031");
+        AccountNumber acc2 = new AccountNumber("0000000032");
+        AccountNumber acc3 = new AccountNumber("0000000033");
 
-        // Сценарий 2: сбой после списания (rollback)
-        resetPair(repository, accA, accB);
-        System.out.println("\n=== Сценарий 2: искусственная ошибка после списания ===");
-        try {
-            crashingTransfer.transfer(accA, accB, 100.0);
-        } catch (RuntimeException e) {
-            System.out.println("Ошибка поймана: " + e.getMessage());
-        }
-        printBalances(repository, accA, accB);
+        if (accountService.find(acc1).isEmpty()) {
+            System.out.println("=== Первый запуск: выполняем пополнение, списание, перевод и сбой журнала ===");
+            accountService.open(new DebitAccount(acc1, "Ivan", 1000.0));
+            accountService.open(new DebitAccount(acc2, "Petr", 500.0));
+            accountService.open(new DebitAccount(acc3, "Anna", 2000.0));
 
-        // Сценарий 3: недостаточно средств (перевод 1100)
-        resetPair(repository, accA, accB);
-        System.out.println("\n=== Сценарий 3: недостаточно средств (1100) ===");
-        try {
-            normalTransfer.transfer(accA, accB, 1100.0);
-        } catch (RuntimeException e) {
-            System.out.println("Операция отклонена: " + e.getMessage());
-        }
-        printBalances(repository, accA, accB);
+            accountService.deposit(acc1, 300.0);
+            accountService.withdraw(acc1, 200.0);
+            transferService.transfer(acc1, acc2, 100.0);
+            accountService.deposit(acc3, 500.0); // операция по чужому счёту
 
-        // Сценарий 4: несуществующий получатель
-        resetPair(repository, accA, accB);
-        System.out.println("\n=== Сценарий 4: несуществующий получатель ===");
-        try {
-            normalTransfer.transfer(accA, missing, 100.0);
-        } catch (RuntimeException e) {
-            System.out.println("Операция отклонена: " + e.getMessage());
-        }
-        printBalances(repository, accA, accB);
-    }
+            // отказ по нехватке средств (сохранится со статусом REJECTED отдельно после отката)
+            try {
+                transferService.transfer(acc1, acc2, 9000.0);
+            } catch (InsufficientFundsException e) {
+                System.out.println("Бизнес-отказ зафиксирован: " + e.getMessage());
+            }
 
-    private static void resetPair(AccountRepository repository, AccountNumber a, AccountNumber b) {
-        resetOne(repository, new DebitAccount(a, "Alice", 1000.0));
-        resetOne(repository, new DebitAccount(b, "Bob", 500.0));
-    }
+            // имитация ошибки записи в журнал (должен сработать rollback всего перевода)
+            JdbcTransactionJournal brokenJournal = new JdbcTransactionJournal(
+                    factory,
+                    () -> { throw new IllegalStateException("Искусственная ошибка записи журнала"); }
+            );
+            TransferService brokenJournalTransfer = new TransferService(
+                    new NoCommission(), msg -> {}, factory, repository, brokenJournal
+            );
 
-    private static void resetOne(AccountRepository repository, BankAccount account) {
-        if (repository.findById(account.getNumber()).isEmpty()) {
-            repository.create(account);
+            try {
+                brokenJournalTransfer.transfer(acc1, acc2, 250.0);
+            } catch (IllegalStateException e) {
+                System.out.println("Ошибка журнала поймана: " + e.getMessage());
+            }
+
+            System.out.println("Балансы после ошибки журнала (новое соединение): "
+                    + "acc1=" + repository.findById(acc1).orElseThrow().getBalance()
+                    + ", acc2=" + repository.findById(acc2).orElseThrow().getBalance());
+            System.out.println("Перезапустите приложение ещё раз для проверки чтения истории после рестарта.");
         } else {
-            repository.update(account);
+            System.out.println("=== Повторный запуск JVM: читаем историю операций из PostgreSQL ===");
         }
-    }
 
-    private static void printBalances(AccountRepository repository, AccountNumber a, AccountNumber b) {
-        // каждый findById открывает новое соединение и читает фактическое состояние из БД
-        double balA = repository.findById(a).orElseThrow().getBalance();
-        double balB = repository.findById(b).orElseThrow().getBalance();
-        System.out.println("Из БД (новое соединение): A=" + balA + ", B=" + balB + ", сумма=" + (balA + balB));
+        List<BankOperation> all = journal.findAll();
+        System.out.println("\nВсе операции в БД (" + all.size() + "):");
+        for (BankOperation op : all) {
+            System.out.println("  #" + op.id() + " " + op.type() + " " + op.status()
+                    + " from=" + op.fromAccount() + " to=" + op.toAccount()
+                    + " amount=" + op.amount() + (op.errorMessage() != null ? " err=" + op.errorMessage() : ""));
+        }
+
+        List<BankOperation> acc1History = journal.findByAccount(acc1);
+        System.out.println("\nИстория только по счёту " + acc1.value() + " (без чужого " + acc3.value() + "):");
+        for (BankOperation op : acc1History) {
+            System.out.println("  #" + op.id() + " " + op.type() + " " + op.status() + " amount=" + op.amount());
+        }
+
+        System.out.println("\nОтчёт (Stream API) успешных операций: "
+                + BankReports.successfulOperations(all).size()
+                + ", сумма=" + BankReports.totalSuccessfulAmount(all));
+        System.out.println("Отчёт (SQL SUM) сумма успешных операций: " + journal.totalSuccessfulAmount());
+        System.out.println("Сводка по счетам (существующий BankReports): "
+                + BankReports.countByAccount(journal.findAllAsTransactions()));
     }
 }

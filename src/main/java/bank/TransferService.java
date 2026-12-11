@@ -1,6 +1,7 @@
 package bank;
 
 import bank.adapters.JdbcAccountRepository;
+import bank.adapters.JdbcTransactionJournal;
 import bank.db.DataAccessException;
 import bank.db.DbConnectionFactory;
 import bank.domain.AccountNumber;
@@ -25,6 +26,7 @@ public class TransferService {
     private final TransactionJournal journal;
     private final DbConnectionFactory connectionFactory;
     private final JdbcAccountRepository jdbcAccountRepository;
+    private final JdbcTransactionJournal jdbcJournal;
     private final Runnable afterWithdrawHook;
 
     public TransferService(CommissionPolicy commissionPolicy, NotificationService notificationService) {
@@ -43,7 +45,7 @@ public class TransferService {
             NotificationService notificationService,
             BlockedAccountRegistry blockedAccounts,
             TransactionJournal journal) {
-        this(commissionPolicy, notificationService, blockedAccounts, journal, null, null, () -> {});
+        this(commissionPolicy, notificationService, blockedAccounts, journal, null, null, null, () -> {});
     }
 
     // 05.12 этап 5: конструктор для транзакционных переводов через PostgreSQL
@@ -53,10 +55,21 @@ public class TransferService {
             DbConnectionFactory connectionFactory,
             JdbcAccountRepository jdbcAccountRepository) {
         this(commissionPolicy, notificationService, new BlockedAccountRegistry(), null,
-                connectionFactory, jdbcAccountRepository, () -> {});
+                connectionFactory, jdbcAccountRepository, null, () -> {});
     }
 
-    // 05.12 этап 5: конструктор с управляемой точкой сбоя после списания (для проверки rollback)
+    // 05.12 этап 6: транзакционный перевод с записью в PostgreSQL-журнал
+    public TransferService(
+            CommissionPolicy commissionPolicy,
+            NotificationService notificationService,
+            DbConnectionFactory connectionFactory,
+            JdbcAccountRepository jdbcAccountRepository,
+            JdbcTransactionJournal jdbcJournal) {
+        this(commissionPolicy, notificationService, new BlockedAccountRegistry(), null,
+                connectionFactory, jdbcAccountRepository, jdbcJournal, () -> {});
+    }
+
+    // 05.12 этап 5: конструктор с управляемой точкой сбоя после списания
     public TransferService(
             CommissionPolicy commissionPolicy,
             NotificationService notificationService,
@@ -65,12 +78,26 @@ public class TransferService {
             DbConnectionFactory connectionFactory,
             JdbcAccountRepository jdbcAccountRepository,
             Runnable afterWithdrawHook) {
+        this(commissionPolicy, notificationService, blockedAccounts, journal,
+                connectionFactory, jdbcAccountRepository, null, afterWithdrawHook);
+    }
+
+    public TransferService(
+            CommissionPolicy commissionPolicy,
+            NotificationService notificationService,
+            BlockedAccountRegistry blockedAccounts,
+            TransactionJournal journal,
+            DbConnectionFactory connectionFactory,
+            JdbcAccountRepository jdbcAccountRepository,
+            JdbcTransactionJournal jdbcJournal,
+            Runnable afterWithdrawHook) {
         this.commissionPolicy = commissionPolicy;
         this.notificationService = notificationService;
         this.blockedAccounts = blockedAccounts;
         this.journal = journal;
         this.connectionFactory = connectionFactory;
         this.jdbcAccountRepository = jdbcAccountRepository;
+        this.jdbcJournal = jdbcJournal;
         this.afterWithdrawHook = afterWithdrawHook != null ? afterWithdrawHook : () -> {};
     }
 
@@ -105,16 +132,26 @@ public class TransferService {
         recordJournalAndNotify(from.getNumber(), amount);
     }
 
-    // 05.12 этап 5: атомарный перевод в одной транзакции PostgreSQL (autoCommit = false)
+    // 05.12 этап 5 + этап 6: атомарный перевод и запись журнала в одной транзакции PostgreSQL
     public void transfer(AccountNumber fromNumber, AccountNumber toNumber, double amount) {
         if (connectionFactory == null || jdbcAccountRepository == null) {
             throw new IllegalStateException("Транзакционный режим БД не настроен");
         }
-        validateTransferRequest(fromNumber, toNumber, amount);
+        try {
+            validateTransferRequest(fromNumber, toNumber, amount);
+        } catch (TransferLimitExceededException | IllegalStateException e) {
+            if (jdbcJournal != null && amount > 0) {
+                recordRejectedSafely(fromNumber, toNumber, amount, 0.0, e);
+            }
+            throw e;
+        }
+
+        double commission = commissionPolicy.calculate(amount);
 
         try (Connection connection = connectionFactory.getConnection()) {
             boolean previousAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
+            boolean journalStep = false;
             try {
                 if (jdbcAccountRepository.isClosed(connection, fromNumber)) {
                     throw new IllegalStateException("Счёт отправителя закрыт: " + fromNumber.value());
@@ -128,8 +165,6 @@ public class TransferService {
                 BankAccount to = jdbcAccountRepository.findById(connection, toNumber)
                         .orElseThrow(() -> new EntityNotFoundException("Счёт не найден: " + toNumber.value()));
 
-                double commission = commissionPolicy.calculate(amount);
-
                 from.withdraw(amount + commission);
                 jdbcAccountRepository.update(connection, from);
 
@@ -139,7 +174,19 @@ public class TransferService {
                 to.deposit(amount);
                 jdbcAccountRepository.update(connection, to);
 
+                if (jdbcJournal != null) {
+                    journalStep = true;
+                    jdbcJournal.recordTransfer(connection, fromNumber, toNumber, amount, commission);
+                }
+
                 connection.commit();
+            } catch (InsufficientFundsException | EntityNotFoundException | IllegalStateException e) {
+                rollbackQuietly(connection, e);
+                // технические ошибки записи журнала не пишем как бизнес-отказ
+                if (!journalStep && jdbcJournal != null) {
+                    recordRejectedSafely(fromNumber, toNumber, amount, commission, e);
+                }
+                throw e;
             } catch (RuntimeException e) {
                 rollbackQuietly(connection, e);
                 throw e;
@@ -171,6 +218,19 @@ public class TransferService {
         }
         if (amount > TRANSFER_LIMIT) {
             throw new TransferLimitExceededException("Transfer limit exceeded");
+        }
+    }
+
+    private void recordRejectedSafely(
+            AccountNumber fromNumber,
+            AccountNumber toNumber,
+            double amount,
+            double commission,
+            RuntimeException cause) {
+        try {
+            jdbcJournal.recordRejected(TransactionType.TRANSFER, fromNumber, toNumber, amount, commission, cause.getMessage());
+        } catch (RuntimeException journalEx) {
+            cause.addSuppressed(journalEx);
         }
     }
 

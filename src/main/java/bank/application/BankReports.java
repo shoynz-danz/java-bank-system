@@ -4,6 +4,8 @@ import bank.DebitAccount;
 import bank.domain.AccountNumber;
 import bank.domain.BankAccount;
 import bank.domain.Transaction;
+import bank.TransactionStatus;
+import bank.domain.BankOperation;
 
 import java.util.HashMap;
 import java.util.List;
@@ -71,5 +73,25 @@ public class BankReports {
             result.put(number, old + tx.amount());
         }
         return result;
+    }
+
+    // 05.12 этап 6: отчёты по операциям из журнала БД (история по счёту, успешные, общая сумма)
+    public static List<BankOperation> accountHistory(List<BankOperation> operations, AccountNumber account) {
+        return operations.stream()
+                .filter(op -> account.equals(op.fromAccount()) || account.equals(op.toAccount()))
+                .toList();
+    }
+
+    public static List<BankOperation> successfulOperations(List<BankOperation> operations) {
+        return operations.stream()
+                .filter(op -> op.status() == TransactionStatus.SUCCESS)
+                .toList();
+    }
+
+    public static double totalSuccessfulAmount(List<BankOperation> operations) {
+        return operations.stream()
+                .filter(op -> op.status() == TransactionStatus.SUCCESS)
+                .mapToDouble(BankOperation::amount)
+                .sum();
     }
 }
