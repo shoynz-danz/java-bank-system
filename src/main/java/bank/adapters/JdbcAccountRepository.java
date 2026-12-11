@@ -21,7 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-// 05.12 этап 3: JDBC-реализация AccountRepository на PostgreSQL
+// 05.12 этап 3 + этап 5: JDBC-реализация AccountRepository с поддержкой работы в едином Connection
 public class JdbcAccountRepository implements AccountRepository {
 
     private final DbConnectionFactory connectionFactory;
@@ -63,6 +63,14 @@ public class JdbcAccountRepository implements AccountRepository {
 
     @Override
     public Optional<BankAccount> findById(AccountNumber number) {
+        try (Connection connection = connectionFactory.getConnection()) {
+            return findById(connection, number);
+        } catch (SQLException e) {
+            throw new DataAccessException("Ошибка при поиске счёта в БД", e);
+        }
+    }
+
+    public Optional<BankAccount> findById(Connection connection, AccountNumber number) throws SQLException {
         if (number == null) {
             throw new IllegalArgumentException("Номер счёта не может быть null");
         }
@@ -72,8 +80,7 @@ public class JdbcAccountRepository implements AccountRepository {
                 WHERE account_number = ? AND closed = FALSE
                 """;
 
-        try (Connection connection = connectionFactory.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, number.value());
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
@@ -81,8 +88,6 @@ public class JdbcAccountRepository implements AccountRepository {
                 }
                 return Optional.empty();
             }
-        } catch (SQLException e) {
-            throw new DataAccessException("Ошибка при поиске счёта в БД", e);
         }
     }
 
@@ -110,6 +115,14 @@ public class JdbcAccountRepository implements AccountRepository {
 
     @Override
     public void update(BankAccount account) {
+        try (Connection connection = connectionFactory.getConnection()) {
+            update(connection, account);
+        } catch (SQLException e) {
+            throw new DataAccessException("Ошибка при обновлении счёта в БД", e);
+        }
+    }
+
+    public void update(Connection connection, BankAccount account) throws SQLException {
         if (account == null) {
             throw new IllegalArgumentException("Счёт не может быть null");
         }
@@ -120,8 +133,7 @@ public class JdbcAccountRepository implements AccountRepository {
                 WHERE account_number = ? AND closed = FALSE
                 """;
 
-        try (Connection connection = connectionFactory.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, account.getOwner());
             ps.setString(2, params.type());
             ps.setBigDecimal(3, toMoney(account.getBalance()));
@@ -130,14 +142,12 @@ public class JdbcAccountRepository implements AccountRepository {
             ps.setString(6, account.getNumber().value());
 
             int updated = ps.executeUpdate();
-            if (updated == 0) {
-                if (isClosed(account.getNumber())) {
+            if (updated != 1) {
+                if (isClosed(connection, account.getNumber())) {
                     throw new IllegalStateException("Счёт закрыт: " + account.getNumber().value());
                 }
                 throw new EntityNotFoundException("Счёт не найден: " + account.getNumber().value());
             }
-        } catch (SQLException e) {
-            throw new DataAccessException("Ошибка при обновлении счёта в БД", e);
         }
     }
 
@@ -159,19 +169,24 @@ public class JdbcAccountRepository implements AccountRepository {
 
     @Override
     public boolean isClosed(AccountNumber number) {
+        try (Connection connection = connectionFactory.getConnection()) {
+            return isClosed(connection, number);
+        } catch (SQLException e) {
+            throw new DataAccessException("Ошибка при проверке статуса счёта в БД", e);
+        }
+    }
+
+    public boolean isClosed(Connection connection, AccountNumber number) throws SQLException {
         if (number == null) {
             throw new IllegalArgumentException("Номер счёта не может быть null");
         }
         String sql = "SELECT closed FROM accounts WHERE account_number = ?";
 
-        try (Connection connection = connectionFactory.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, number.value());
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() && rs.getBoolean("closed");
             }
-        } catch (SQLException e) {
-            throw new DataAccessException("Ошибка при проверке статуса счёта в БД", e);
         }
     }
 
@@ -193,7 +208,6 @@ public class JdbcAccountRepository implements AccountRepository {
                 if (balance >= 0) {
                     yield new CreditAccount(number.value(), owner, balance, limitVal);
                 }
-                // BankAccount не принимает начальный баланс < 0, поэтому уходим в минус через withdraw
                 CreditAccount credit = new CreditAccount(number.value(), owner, 0.0, limitVal);
                 credit.withdraw(-balance);
                 yield credit;
