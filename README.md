@@ -1,3 +1,59 @@
+# Persistent Bank (PostgreSQL, JDBC и JPA)
+
+## Запуск БД и приложения
+
+### Локальный PostgreSQL 17
+1. Создать пользователя и две базы (`bank` и тестовую `bank_test`):
+   ```sql
+   CREATE USER bank WITH PASSWORD 'bank';
+   CREATE DATABASE bank OWNER bank;
+   CREATE DATABASE bank_test OWNER bank;
+   ```
+2. Накатить схему на основную базу:
+   ```powershell
+   psql -U bank -d bank -f src/main/resources/db/schema.sql
+   ```
+3. Создать `db.properties` в корне проекта (файл в `.gitignore`):
+   ```properties
+   db.url=jdbc:postgresql://localhost:5432/bank
+   db.user=bank
+   db.password=bank
+   ```
+   *(Можно задать и через переменные окружения `DB_URL`, `DB_USER`, `DB_PASSWORD`, а для тестов — `TEST_DB_URL`, `TEST_DB_USER`, `TEST_DB_PASSWORD`; по умолчанию тесты сами берут `bank_test`.)*
+
+### Docker Compose (вариант)
+```powershell
+docker compose up -d
+```
+Схема из `src/main/resources/db/schema.sql` применится при создании контейнера, адрес будет `jdbc:postgresql://localhost:55432/bank`.
+
+### Классы и тесты
+- Проверка БД (`SELECT 1`): `bank.db.DbCheckApplication`
+- Основной запуск: `bank.PersistentBankApplication` (аргумент `jpa` или `jdbc`)
+- Все тесты (нужна запущенная PostgreSQL и `bank_test`): `mvn test` или в IDEA правый клик по `src/test/java` -> `Run 'All Tests'`
+
+## Схема БД (`src/main/resources/db/schema.sql`)
+- `accounts` — `id`, `account_number` (`UNIQUE`, 10 цифр), `owner`, `account_type` (`DEBIT`/`SAVINGS`/`CREDIT`), `balance`, `minimum_balance`, `credit_limit`, `closed`, `created_at`. Проверки в БД: у `DEBIT`/`SAVINGS` баланс `>= 0`, у `CREDIT` не ниже `-credit_limit`. Счёт при закрытии не удаляется (`closed = TRUE`), чтобы сохранялась история.
+- `transactions` — `id`, `operation_type` (`DEPOSIT`/`WITHDRAWAL`/`TRANSFER`), `from_account_id`, `to_account_id` (FK на `accounts`), `amount > 0`, `commission >= 0`, `status` (`SUCCESS`/`REJECTED`), `error_message`, `created_at` + индексы.
+
+## Этапы (1–8)
+1. Подключение к PostgreSQL (`DbConfig`, `DbConnectionFactory`, `DbCheckApplication`).
+2. Схема таблиц и ограничения (`schema.sql`).
+3. `JdbcAccountRepository` и маппинг всех типов счетов.
+4. `AccountService`: открытие, пополнение, списание и закрытие с сохранением в БД.
+5. `TransferService`: перевод в одной транзакции (`commit`/`rollback`, точка имитации сбоя).
+6. `JdbcTransactionJournal` и отчёты в `BankReports`.
+7. `JpaAccountRepository`, `AccountEntity`, `persistence.xml` (`validate`) и Dirty Checking.
+8. Интеграционные тесты JDBC и JPA на `bank_test` (`PostgresPersistenceIntegrationTest`, `JpaAccountRepositoryIntegrationTest`).
+
+## Ограничения и учёт ошибок
+- Бизнес-отказы (нехватка средств, лимит, закрытый/заблокированный/несуществующий счёт) при `amount > 0` откатывают транзакцию и пишутся отдельно со статусом `REJECTED`. Невалидные суммы (`<= 0`) и технические ошибки БД/журнала транзакцию откатывают и в журнал не пишутся.
+- В режиме `jpa` переводы отключены (`UnsupportedOperationException`), чтобы не мешать JDBC- и JPA-транзакции — для переводов с журналом используется `jdbc`.
+- В доменных классах суммы хранятся в `double`, при записи в БД переводятся в `BigDecimal` (`NUMERIC(19,2)`).
+- Конкурентные переводы с `SELECT FOR UPDATE` (этап 9) не подключались.
+
+---
+
 # Конкурентный банк 2.0
 
 ## Сравнение стратегий ExecutorService (Этап 2)
