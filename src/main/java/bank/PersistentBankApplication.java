@@ -2,94 +2,93 @@ package bank;
 
 import bank.adapters.JdbcAccountRepository;
 import bank.adapters.JdbcTransactionJournal;
+import bank.adapters.JpaAccountRepository;
 import bank.application.AccountService;
-import bank.application.BankReports;
 import bank.db.DbConfig;
 import bank.db.DbConnectionFactory;
 import bank.domain.AccountNumber;
-import bank.domain.BankOperation;
+import bank.jpa.JpaFactory;
+import bank.ports.AccountRepository;
+import jakarta.persistence.EntityManagerFactory;
 
-import java.util.List;
-
-// 05.12 этап 6: проверка журнала операций в PostgreSQL, rollback при сбое журнала и отчётов
+// 05.12 этап 7: точка сборки с переключением JDBC / JPA и проверкой Dirty Checking
 public class PersistentBankApplication {
 
     public static void main(String[] args) {
+        String mode = args.length > 0 ? args[0] : "jpa";
+
         DbConfig config = DbConfig.load();
-        DbConnectionFactory factory = new DbConnectionFactory(config);
-        factory.checkConnection();
+        DbConnectionFactory connectionFactory = new DbConnectionFactory(config);
+        connectionFactory.checkConnection();
 
-        JdbcAccountRepository repository = new JdbcAccountRepository(factory);
-        JdbcTransactionJournal journal = new JdbcTransactionJournal(factory);
-        AccountService accountService = new AccountService(factory, repository, journal);
-        TransferService transferService = new TransferService(
-                new NoCommission(), msg -> {}, factory, repository, journal
-        );
+        EntityManagerFactory emf = "jpa".equals(mode) ? JpaFactory.create(config) : null;
+        try {
+            AccountRepository repository = createRepository(mode, connectionFactory, emf);
+            AccountService accountService = new AccountService(repository);
 
-        AccountNumber acc1 = new AccountNumber("0000000031");
-        AccountNumber acc2 = new AccountNumber("0000000032");
-        AccountNumber acc3 = new AccountNumber("0000000033");
-
-        if (accountService.find(acc1).isEmpty()) {
-            System.out.println("=== Первый запуск: выполняем пополнение, списание, перевод и сбой журнала ===");
-            accountService.open(new DebitAccount(acc1, "Ivan", 1000.0));
-            accountService.open(new DebitAccount(acc2, "Petr", 500.0));
-            accountService.open(new DebitAccount(acc3, "Anna", 2000.0));
-
-            accountService.deposit(acc1, 300.0);
-            accountService.withdraw(acc1, 200.0);
-            transferService.transfer(acc1, acc2, 100.0);
-            accountService.deposit(acc3, 500.0); // операция по чужому счёту
-
-            // отказ по нехватке средств (сохранится со статусом REJECTED отдельно после отката)
-            try {
-                transferService.transfer(acc1, acc2, 9000.0);
-            } catch (InsufficientFundsException e) {
-                System.out.println("Бизнес-отказ зафиксирован: " + e.getMessage());
+            if ("jpa".equals(mode)) {
+                runJpaDemo((JpaAccountRepository) repository, accountService, new JdbcAccountRepository(connectionFactory));
+            } else {
+                JdbcTransactionJournal journal = new JdbcTransactionJournal(connectionFactory);
+                TransferService transferService = new TransferService(
+                        new NoCommission(), msg -> {}, connectionFactory, (JdbcAccountRepository) repository, journal);
+                System.out.println("Режим JDBC активен (" + transferService.getClass().getSimpleName() + ")");
+                System.out.println("Счетов в БД: " + accountService.findAll().size());
+                System.out.println("Операций в журнале: " + journal.findAll().size());
             }
-
-            // имитация ошибки записи в журнал (должен сработать rollback всего перевода)
-            JdbcTransactionJournal brokenJournal = new JdbcTransactionJournal(
-                    factory,
-                    () -> { throw new IllegalStateException("Искусственная ошибка записи журнала"); }
-            );
-            TransferService brokenJournalTransfer = new TransferService(
-                    new NoCommission(), msg -> {}, factory, repository, brokenJournal
-            );
-
-            try {
-                brokenJournalTransfer.transfer(acc1, acc2, 250.0);
-            } catch (IllegalStateException e) {
-                System.out.println("Ошибка журнала поймана: " + e.getMessage());
+        } finally {
+            if (emf != null) {
+                emf.close();
             }
+        }
+    }
 
-            System.out.println("Балансы после ошибки журнала (новое соединение): "
-                    + "acc1=" + repository.findById(acc1).orElseThrow().getBalance()
-                    + ", acc2=" + repository.findById(acc2).orElseThrow().getBalance());
-            System.out.println("Перезапустите приложение ещё раз для проверки чтения истории после рестарта.");
+    private static void runJpaDemo(
+            JpaAccountRepository jpaRepo,
+            AccountService accountService,
+            JdbcAccountRepository jdbcRepo) {
+        AccountNumber accJpa = new AccountNumber("0000000041");
+
+        if (accountService.find(accJpa).isEmpty()) {
+            System.out.println("=== Первый запуск (JPA): создание, пополнение и Dirty Checking ===");
+            accountService.open(new DebitAccount(accJpa, "Elena", 2000.0));
+            accountService.deposit(accJpa, 500.0);
+            System.out.println("Баланс через JPA после deposit: " + accountService.find(accJpa).orElseThrow().getBalance());
+
+            jpaRepo.updateBalanceDirtyChecking(accJpa, 3333.0);
+            System.out.println("Баланс после Dirty Checking (новое чтение JPA): "
+                    + jpaRepo.findById(accJpa).orElseThrow().getBalance());
         } else {
-            System.out.println("=== Повторный запуск JVM: читаем историю операций из PostgreSQL ===");
+            System.out.println("=== Повторный запуск JVM (JPA): читаем существующий счёт ===");
+            System.out.println("JPA find:  " + accountService.find(accJpa).orElseThrow());
         }
 
-        List<BankOperation> all = journal.findAll();
-        System.out.println("\nВсе операции в БД (" + all.size() + "):");
-        for (BankOperation op : all) {
-            System.out.println("  #" + op.id() + " " + op.type() + " " + op.status()
-                    + " from=" + op.fromAccount() + " to=" + op.toAccount()
-                    + " amount=" + op.amount() + (op.errorMessage() != null ? " err=" + op.errorMessage() : ""));
-        }
+        // совместимость обеих реализаций на общей схеме
+        System.out.println("JDBC find: " + jdbcRepo.findById(accJpa).orElseThrow());
 
-        List<BankOperation> acc1History = journal.findByAccount(acc1);
-        System.out.println("\nИстория только по счёту " + acc1.value() + " (без чужого " + acc3.value() + "):");
-        for (BankOperation op : acc1History) {
-            System.out.println("  #" + op.id() + " " + op.type() + " " + op.status() + " amount=" + op.amount());
+        // переводы в JPA-режиме явно отключены, чтобы не смешивать JDBC и JPA транзакции
+        try {
+            transferInMode("jpa");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("Ограничение JPA-режима: " + e.getMessage());
         }
+    }
 
-        System.out.println("\nОтчёт (Stream API) успешных операций: "
-                + BankReports.successfulOperations(all).size()
-                + ", сумма=" + BankReports.totalSuccessfulAmount(all));
-        System.out.println("Отчёт (SQL SUM) сумма успешных операций: " + journal.totalSuccessfulAmount());
-        System.out.println("Сводка по счетам (существующий BankReports): "
-                + BankReports.countByAccount(journal.findAllAsTransactions()));
+    private static void transferInMode(String mode) {
+        if ("jpa".equals(mode)) {
+            throw new UnsupportedOperationException(
+                    "Переводы в JPA-режиме отключены; для атомарного перевода и журнала используйте JDBC-режим");
+        }
+    }
+
+    private static AccountRepository createRepository(
+            String mode,
+            DbConnectionFactory factory,
+            EntityManagerFactory emf) {
+        return switch (mode) {
+            case "jdbc" -> new JdbcAccountRepository(factory);
+            case "jpa" -> new JpaAccountRepository(emf);
+            default -> throw new IllegalArgumentException("Неизвестный режим: " + mode);
+        };
     }
 }
