@@ -2,6 +2,7 @@ package bank;
 
 import bank.domain.AccountNumber;
 import bank.domain.BankAccount;
+import bank.ports.AccountRepository;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -224,5 +225,64 @@ public class BankService {
 
     public int failedTransfers() {
         return failedTransfers.get();
+    }
+
+    // 12.12 этап 2: конструктор под AccountRepository для Spring DI
+    public BankService(
+            AccountRepository accountRepository,
+            TransferService transferService) {
+        this(toRepository(accountRepository), transferService, new BlockedAccountRegistry());
+    }
+
+    private static Repository<AccountNumber, BankAccount> toRepository(AccountRepository accountRepository) {
+        if (accountRepository == null) {
+            throw new IllegalArgumentException("счета null");
+        }
+        return new AccountRepositoryBridge(accountRepository);
+    }
+
+    private static class AccountRepositoryBridge implements Repository<AccountNumber, BankAccount> {
+        private final AccountRepository delegate;
+
+        private AccountRepositoryBridge(AccountRepository delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void save(BankAccount value) {
+            if (value == null) {
+                throw new IllegalArgumentException("счёт null");
+            }
+            if (delegate.findById(value.getId()).isPresent()) {
+                delegate.update(value);
+            } else {
+                delegate.create(value);
+            }
+        }
+
+        @Override
+        public BankAccount findById(AccountNumber id) {
+            return delegate.findById(id).orElse(null);
+        }
+
+        @Override
+        public boolean existsById(AccountNumber id) {
+            return delegate.findById(id).isPresent();
+        }
+
+        @Override
+        public boolean deleteById(AccountNumber id) {
+            return delegate.close(id);
+        }
+
+        @Override
+        public List<BankAccount> findAll() {
+            return delegate.findAll();
+        }
+
+        @Override
+        public int size() {
+            return delegate.findAll().size();
+        }
     }
 }

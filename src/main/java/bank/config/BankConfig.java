@@ -1,0 +1,59 @@
+package bank.config;
+
+import bank.BankService;
+import bank.NoCommission;
+import bank.TransferService;
+import bank.adapters.ConsoleNotificationAdapter;
+import bank.adapters.InMemoryAccountRepository;
+import bank.adapters.JdbcAccountRepository;
+import bank.db.DbConfig;
+import bank.db.DbConnectionFactory;
+import bank.domain.CommissionPolicy;
+import bank.ports.AccountRepository;
+import bank.ports.NotificationService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+// 12.12 этап 2: регистрация бинов через Java-конфиг (доменная логика не зависит от Spring)
+@Configuration
+public class BankConfig {
+
+    @Bean
+    @ConditionalOnProperty(name = "bank.storage", havingValue = "memory", matchIfMissing = true)
+    public AccountRepository inMemoryAccountRepository() {
+        return new InMemoryAccountRepository();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "bank.storage", havingValue = "jdbc")
+    public AccountRepository jdbcAccountRepository() {
+        DbConfig config = DbConfig.load();
+        DbConnectionFactory factory = new DbConnectionFactory(config);
+        return new JdbcAccountRepository(factory);
+    }
+
+    @Bean
+    public CommissionPolicy commissionPolicy() {
+        return new NoCommission();
+    }
+
+    @Bean
+    public NotificationService notificationService() {
+        return new ConsoleNotificationAdapter();
+    }
+
+    @Bean
+    public TransferService transferService(
+            CommissionPolicy commissionPolicy,
+            NotificationService notificationService) {
+        return new TransferService(commissionPolicy, notificationService);
+    }
+
+    @Bean
+    public BankService bankService(
+            AccountRepository accountRepository,
+            TransferService transferService) {
+        return new BankService(accountRepository, transferService);
+    }
+}
