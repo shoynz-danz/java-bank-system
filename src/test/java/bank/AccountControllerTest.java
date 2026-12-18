@@ -13,7 +13,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 // 12.12 этап 3: проверка REST API счетов (200, 201 + Location, 400, 404)
-@SpringBootTest
+@SpringBootTest(properties = "bank.storage=memory")
 @AutoConfigureMockMvc
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class AccountControllerTest {

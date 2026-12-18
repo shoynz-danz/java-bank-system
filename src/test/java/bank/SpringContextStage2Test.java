@@ -10,7 +10,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import static org.junit.jupiter.api.Assertions.*;
 
 // 12.12 этап 2: проверка контекста, бинов и constructor injection в контроллере
-@SpringBootTest
+@SpringBootTest(properties = "bank.storage=memory")
 class SpringContextStage2Test {
 
     @Autowired
