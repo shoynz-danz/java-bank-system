@@ -13,9 +13,13 @@ import bank.domain.CommissionPolicy;
 import bank.jpa.SpringDataAccountJpaRepository;
 import bank.ports.AccountRepository;
 import bank.ports.NotificationService;
+import bank.application.SpringTransferService;
+import bank.jpa.TransactionJpaRepository;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+
 
 // 12.12 этап 2 + этап 4: выбор реализации AccountRepository (jpa | jdbc | memory)
 @Configuration
@@ -63,5 +67,15 @@ public class BankConfig {
             AccountRepository accountRepository,
             TransferService transferService) {
         return new BankService(accountRepository, transferService);
+    }
+
+    // 12.12 этап 5: транзакционный сервис переводов JPA
+    @Bean
+    public SpringTransferService springTransferService(
+            SpringDataAccountJpaRepository accountJpa,
+            TransactionJpaRepository transactionJpa,
+            CommissionPolicy commissionPolicy,
+            NotificationService notificationService) {
+        return new SpringTransferService(accountJpa, transactionJpa, commissionPolicy, notificationService);
     }
 }

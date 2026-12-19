@@ -1,6 +1,8 @@
 package bank.api;
 
 import bank.EntityNotFoundException;
+import bank.InsufficientFundsException;
+import bank.TransferLimitExceededException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -12,7 +14,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-// 12.12 этап 3: единый формат ошибок 400 и 404 для REST API
+// 12.12 этап 3 + этап 5: единый формат ошибок 400, 404 и 409 для REST API
 @RestControllerAdvice
 public class ApiExceptionHandler {
 
@@ -35,7 +37,7 @@ public class ApiExceptionHandler {
                 .body(new ErrorResponse(400, "Некорректный JSON или значение поля", Map.of()));
     }
 
-    @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class})
+    @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class, TransferLimitExceededException.class})
     public ResponseEntity<ErrorResponse> handleBadRequest(RuntimeException ex) {
         return ResponseEntity.badRequest()
                 .body(new ErrorResponse(400, ex.getMessage(), Map.of()));
@@ -45,5 +47,11 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> handleNotFound(EntityNotFoundException ex) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(new ErrorResponse(404, ex.getMessage(), Map.of()));
+    }
+
+    @ExceptionHandler(InsufficientFundsException.class)
+    public ResponseEntity<ErrorResponse> handleConflict(InsufficientFundsException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new ErrorResponse(409, ex.getMessage(), Map.of()));
     }
 }

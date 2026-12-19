@@ -52,14 +52,14 @@ public class SpringDataJpaAccountRepository implements AccountRepository {
             throw new IllegalArgumentException("Номер счёта не может быть null");
         }
         return jpa.findByAccountNumberAndClosedFalse(number.value())
-                .map(this::toDomain);
+                .map(SpringDataJpaAccountRepository::toDomain);
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<BankAccount> findAll() {
         return jpa.findAllByClosedFalseOrderByIdAsc().stream()
-                .map(this::toDomain)
+                .map(SpringDataJpaAccountRepository::toDomain)
                 .toList();
     }
 
@@ -126,7 +126,7 @@ public class SpringDataJpaAccountRepository implements AccountRepository {
         throw new IllegalArgumentException("Неподдерживаемый тип счёта: " + account.getClass().getSimpleName());
     }
 
-    private BankAccount toDomain(AccountEntity entity) {
+    public static BankAccount toDomain(AccountEntity entity) {
         AccountNumber number = new AccountNumber(entity.getAccountNumber());
         String owner = entity.getOwner();
         double balance = entity.getBalance().doubleValue();
@@ -148,7 +148,7 @@ public class SpringDataJpaAccountRepository implements AccountRepository {
         };
     }
 
-    private BigDecimal toMoney(double value) {
+    public static BigDecimal toMoney(double value) {
         return BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP);
     }
 }
